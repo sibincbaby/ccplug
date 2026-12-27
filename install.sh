@@ -15,5 +15,5 @@ install -m 0755 "$tmp/${BIN}" "${DEST}/${BIN}"
 rm -rf "$tmp"
 echo "Installed ${BIN} to ${DEST}/${BIN}"
 
-# Drop the agent-facing skill into ~/.claude/skills (idempotent; --force to refresh)
-"${DEST}/${BIN}" skill install || true
+# Drop the agent-facing skill into ~/.claude/skills (--force so an upgrade replaces the old one)
+"${DEST}/${BIN}" skill install --force || true
