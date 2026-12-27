@@ -5,7 +5,7 @@ description: Use when you want to reduce a project's Claude Code startup/context
 
 # ccplug
 
-A fast CLI to control **which globally-installed Claude Code plugins are enabled per project**. Everything stays installed globally (auto-update on); ccplug writes a per-project enabled subset into `.claude/settings.json`, so a project only pays the context cost of the plugins it needs.
+A fast CLI to control **which globally-installed Claude Code plugins and personal skills are enabled per project**. Everything stays installed globally (auto-update on); ccplug writes a per-project enabled subset into `.claude/settings.json`, so a project only pays the context cost of the plugins it needs.
 
 **Prerequisite:** this skill drives the `ccplug` binary — it does not ship it. If `ccplug` is not on PATH, tell the user to install it (`cargo install ccplug`, or the `install.sh` one-liner in the README) and stop; do not try to build it from source yourself.
 
@@ -15,9 +15,13 @@ A fast CLI to control **which globally-installed Claude Code plugins are enabled
    ```bash
    ccplug list --json
    ```
-   → every global plugin with `id`, `enabled`, `provides`, and its `skills` — and **each skill carries its own `description`**.
+   → names, states and costs, without descriptions. `plugins` has `id`, `enabled`, `estTokens`, `provides` and skill names; ids ending in `@synced` come from claude.ai. `skills` holds personal and project skills with `owner`, `state` and `estTokens`. `summary.enabledEst` is how many tokens they add to a session together, after Claude Code's cap on the skill list; `summary.overBudget` is how many tokens the list is past that cap.
 
-2. **Decide the subset by reading descriptions, not names.** Each skill's `description` is its "what it does + when to use it" summary (the same text Claude uses to decide when to fire the skill). Judge fit from that, not the plugin name. A name like `vercel` tells you little; its skills' descriptions tell you whether this project will ever call them. Only crack open a skill's full `SKILL.md` body if a description is genuinely ambiguous — bodies are large and lazy-loaded, so reading them wholesale re-pays the very context tax ccplug exists to remove.
+2. **Decide the subset by reading descriptions, not names.** Get them for the enabled items that cost the most or whose fit is unclear, several names at once:
+   ```bash
+   ccplug list vercel deploy --json
+   ```
+   → the plugin's own `description` and each skill's, the same text Claude uses to decide when to fire the skill. A name like `vercel` tells you little; the descriptions tell you whether this project will ever call it. Only open a skill's full `SKILL.md` if its description is ambiguous, because bodies are large.
 
    Decide on **fit × cost**: a high `estTokens` skill the project will never trigger is the first to disable; a cheap, occasionally-useful one can stay.
 
@@ -36,11 +40,15 @@ A fast CLI to control **which globally-installed Claude Code plugins are enabled
    ```
    → `effectivePlugins` (with the winning `source` scope) after the cascade.
 
+   Report the saving as the drop in `enabledEst`, not as a sum of `estTokens`: those are full costs, and Claude Code was already cutting descriptions to fit. If `overBudget` was above 0 the drop is often small, and the main gain is that the skills you kept now show fuller descriptions. Neither number includes a plugin's MCP tools or startup-hook text; `/context` shows the real total.
+
 ## Targets
 
 ```
 plugin            e.g. vercel                 → the whole plugin
 plugin@market     e.g. vercel@claude-...      → disambiguate same name across marketplaces
+name@synced       e.g. design@synced          → a plugin synced from claude.ai
+skill             e.g. deploy                 → a personal/project skill (loose:deploy if a plugin has that name)
 plugin:skill      e.g. vercel:nextjs          → a single skill  (see v1 limit below)
 plugin:*          e.g. vercel:*               → all skills of a plugin (v1: same as whole plugin)
 ```

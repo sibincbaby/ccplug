@@ -9,8 +9,8 @@ use clap::Parser;
 use std::io::Read;
 use std::path::PathBuf;
 
-use cli::{Cli, Command, CommonFlags, MutateArgs, SkillAction};
-use output::TargetResult;
+use cli::{Cli, Command, CommonFlags, ListArgs, MutateArgs, SkillAction};
+use output::{TargetResult, Totals};
 use settings::Change;
 use target::{resolve, Kind};
 
@@ -88,9 +88,91 @@ fn dirs_from(f: &CommonFlags) -> Result<(PathBuf, PathBuf)> {
     Ok((home, project))
 }
 
-fn cmd_list(f: CommonFlags) -> Result<()> {
+/// Every plugin's on/off with where that comes from: the winning scope, `default` for a synced
+/// plugin no settings file mentions, or `shadowed` for a synced one an installed plugin replaces.
+fn effective_plugins(
+    eff: &settings::Effective,
+    inv: &[inventory::Plugin],
+) -> Vec<(String, bool, &'static str)> {
+    let mut rows: Vec<(String, bool, &'static str)> = eff
+        .plugins
+        .iter()
+        .map(|(id, on, src)| (id.clone(), *on, src.as_str()))
+        .collect();
+    for p in inv.iter().filter(|p| p.marketplace == "synced") {
+        if !rows.iter().any(|(id, ..)| *id == p.id) {
+            rows.push((p.id.clone(), p.default_on, "default"));
+        }
+        let shadowed = inv.iter().any(|q| {
+            q.name == p.name && q.id != p.id && rows.iter().any(|(id, on, _)| *id == q.id && *on)
+        });
+        if shadowed {
+            for r in rows.iter_mut().filter(|r| r.0 == p.id && r.1) {
+                (r.1, r.2) = (false, "shadowed");
+            }
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// Loose skills paired with their effective `skillOverrides` state (absent = "on").
+fn skill_states(
+    eff: &settings::Effective,
+    project: &std::path::Path,
+    home: &std::path::Path,
+) -> Vec<(inventory::Skill, String)> {
+    inventory::loose_skills(project, home)
+        .into_iter()
+        .map(|s| {
+            let state = eff.overrides.iter().find(|(k, _)| *k == s.name);
+            let state = state.map_or("on".to_string(), |(_, v)| v.clone());
+            (s, state)
+        })
+        .collect()
+}
+
+/// What the project's plugins and skills add to every session, given that Claude Code cuts the
+/// skill list to a budget. Entries ccplug doesn't manage fill that budget first, so the difference
+/// between two totals is what a change really saves.
+// shortcut: Claude Code keeps every name even past the budget; count them if names alone can fill it.
+fn totals(
+    eff: &settings::Effective,
+    rows: &[(String, bool, &'static str)],
+    plugins: &[inventory::Plugin],
+    skills: &[(inventory::Skill, String)],
+    project: &std::path::Path,
+    home: &std::path::Path,
+) -> Totals {
+    let unmanaged = inventory::unmanaged_tokens(project, home, eff.bundled_skills);
+    let room = eff.skill_budget.saturating_sub(unmanaged);
+    let (mut listed, mut agents, mut all_listed, mut all_agents) = (0, 0, 0, 0);
+    for p in plugins {
+        all_listed += p.listed_tokens();
+        all_agents += p.agent_tokens;
+        if rows.iter().any(|(id, on, _)| *id == p.id && *on) {
+            listed += p.listed_tokens();
+            agents += p.agent_tokens;
+        }
+    }
+    for (s, state) in skills {
+        all_listed += s.est_tokens("on");
+        listed += s.est_tokens(state);
+    }
+    Totals {
+        enabled: listed.min(room) + agents,
+        all: all_listed.min(room) + all_agents,
+        budget: eff.skill_budget,
+        over: (unmanaged + listed).saturating_sub(eff.skill_budget),
+    }
+}
+
+fn cmd_list(a: ListArgs) -> Result<()> {
+    let f = a.common;
     let (home, project) = dirs_from(&f)?;
     let mut plugins = inventory::load(&home)?; // already name-sorted
+    let eff = settings::effective(&project, &home)?;
+    let mut skills = skill_states(&eff, &project, &home);
     if f.sort == cli::SortKey::Cost {
         // expensive first; tie-break by name to stay deterministic
         plugins.sort_by(|a, b| {
@@ -98,14 +180,40 @@ fn cmd_list(f: CommonFlags) -> Result<()> {
                 .cmp(&a.est_tokens())
                 .then_with(|| a.name.cmp(&b.name))
         });
+        skills.sort_by_key(|(s, _)| std::cmp::Reverse(s.est_tokens("on"))); // stable: name order on ties
     }
-    let eff = settings::effective(&project, &home)?;
-    let is_enabled = |id: &str| eff.plugins.iter().any(|(k, b, _)| k == id && *b);
+    let rows = effective_plugins(&eff, &plugins);
+    let is_enabled = |id: &str| rows.iter().any(|(k, b, _)| k == id && *b);
+    let totals = totals(&eff, &rows, &plugins, &skills, &project, &home);
+
+    if !a.names.is_empty() {
+        let loose: Vec<inventory::Skill> = skills.iter().map(|(s, _)| s.clone()).collect();
+        let mut picked = Vec::new();
+        for name in &a.names {
+            let r = resolve(name, &plugins, &loose);
+            if r.plugin_id.is_none() && r.skill.is_none() {
+                anyhow::bail!("{name}: {}", r.reason.unwrap_or_default());
+            }
+            picked.push(r);
+        }
+        plugins.retain(|p| picked.iter().any(|r| r.plugin_id.as_ref() == Some(&p.id)));
+        skills.retain(|(s, _)| {
+            picked
+                .iter()
+                .any(|r| r.kind == Kind::LooseSkill && r.skill.as_ref() == Some(&s.name))
+        });
+    }
 
     if f.json {
-        println!("{}", output::list_json(&plugins, &is_enabled)?);
+        println!(
+            "{}",
+            output::list_json(&plugins, &skills, &is_enabled, &totals, !a.names.is_empty())?
+        );
     } else {
-        println!("{}", output::list_table(&plugins, &is_enabled));
+        println!(
+            "{}",
+            output::list_table(&plugins, &skills, &is_enabled, &totals)
+        );
     }
     Ok(())
 }
@@ -122,19 +230,15 @@ fn cmd_status(f: CommonFlags) -> Result<()> {
             .map(|p| p.est_tokens())
             .unwrap_or(0)
     };
-    let enabled_est: u32 = eff
-        .plugins
-        .iter()
-        .filter(|(_, on, _)| *on)
-        .map(|(id, _, _)| cost_of(id))
-        .sum();
+    let rows = effective_plugins(&eff, &inv);
+    let skills = skill_states(&eff, &project, &home);
+    let totals = totals(&eff, &rows, &inv, &skills, &project, &home);
 
     if f.json {
-        let plugins: Vec<serde_json::Value> = eff
-            .plugins
+        let plugins: Vec<serde_json::Value> = rows
             .iter()
             .map(|(id, on, src)| {
-                serde_json::json!({ "id": id, "enabled": on, "source": src.as_str(), "estTokens": cost_of(id) })
+                serde_json::json!({ "id": id, "enabled": on, "source": src, "estTokens": cost_of(id) })
             })
             .collect();
         let overrides: serde_json::Map<String, serde_json::Value> = eff
@@ -153,7 +257,9 @@ fn cmd_status(f: CommonFlags) -> Result<()> {
                 },
                 "effectivePlugins": plugins,
                 "skillOverrides": overrides,
-                "enabledEst": enabled_est,
+                "enabledEst": totals.enabled,
+                "skillListBudget": totals.budget,
+                "overBudget": totals.over,
             }))?
         );
     } else {
@@ -162,17 +268,20 @@ fn cmd_status(f: CommonFlags) -> Result<()> {
         let mut t = Table::new();
         t.load_preset(UTF8_BORDERS_ONLY);
         t.set_header(vec!["PLUGIN", "ON", "COST (tok)", "SOURCE"]);
-        for (id, on, src) in &eff.plugins {
+        for (id, on, src) in &rows {
             t.add_row(vec![
                 id.clone(),
                 if *on { "✓".into() } else { "·".into() },
                 format!("~{}", cost_of(id)),
-                src.as_str().to_string(),
+                src.to_string(),
             ]);
         }
         println!("project: {}", project.display());
         println!("{t}");
-        println!("enabled cost: ~{enabled_est} tok (est. always-on from skill descriptions)");
+        println!("enabled cost: ~{} tok (est. always-on)", totals.enabled);
+        if let Some(note) = totals.over_note() {
+            println!("{note}");
+        }
         if !eff.overrides.is_empty() {
             println!("skillOverrides:");
             for (k, v) in &eff.overrides {
@@ -309,6 +418,24 @@ fn cmd_mutate(a: MutateArgs, enable: bool) -> Result<i32> {
                 });
             }
             Kind::PluginSkill => unreachable!("plugin-skill is never ok in v1"),
+        }
+    }
+
+    // Turning off an installed plugin lets a synced plugin of the same name load in its place.
+    if !enable {
+        let eff = settings::effective(&project, &home).unwrap_or_default();
+        for p in plugins.iter().filter(|p| p.marketplace == "synced") {
+            let off = |id: &str| change.set_plugin.iter().any(|(k, _)| k == id);
+            let replaces = plugins
+                .iter()
+                .any(|q| q.name == p.name && q.id != p.id && off(&q.id));
+            let setting = eff.plugins.iter().find(|(id, ..)| *id == p.id);
+            if replaces && !off(&p.id) && setting.map_or(p.default_on, |(_, on, _)| *on) {
+                warnings.push(format!(
+                    "{} from claude.ai loads instead; disable it too to drop both",
+                    p.id
+                ));
+            }
         }
     }
 

@@ -1,46 +1,93 @@
-use crate::inventory::Plugin;
+use crate::inventory::{Plugin, Skill};
 use anyhow::Result;
 use comfy_table::presets::UTF8_BORDERS_ONLY;
 use comfy_table::Table;
 
-/// `ccplug list` — JSON per spec §6, with effective `enabled` + `estTokens` per plugin
-/// and a `summary` of total / enabled estimated cost.
-pub fn list_json(plugins: &[Plugin], enabled: &dyn Fn(&str) -> bool) -> Result<String> {
-    let mut total = 0u32;
-    let mut enabled_total = 0u32;
+/// Project-wide cost estimates in tokens, after Claude Code's cap on the skill list.
+pub struct Totals {
+    pub enabled: u32,
+    pub all: u32,
+    pub budget: u32,
+    pub over: u32, // how far the enabled skill list is past the budget
+}
+
+impl Totals {
+    pub fn over_note(&self) -> Option<String> {
+        (self.over > 0).then(|| {
+            format!(
+                "skill list is ~{over} tok over Claude Code's ~{} tok cap, so descriptions are cut short; \
+                 trimming the first ~{over} tok of skills saves nothing but gives the rest fuller descriptions",
+                self.budget,
+                over = self.over
+            )
+        })
+    }
+}
+
+/// `ccplug list` — JSON with effective `enabled` + `estTokens` per plugin,
+/// the loose `skills` with their `skillOverrides` state, and a `summary` for the whole project.
+/// Descriptions make up most of the text and Claude pays to read it, so they need `full`.
+pub fn list_json(
+    plugins: &[Plugin],
+    skills: &[(Skill, String)],
+    enabled: &dyn Fn(&str) -> bool,
+    totals: &Totals,
+    full: bool,
+) -> Result<String> {
     let arr: Vec<serde_json::Value> = plugins
         .iter()
         .map(|p| {
-            let cost = p.est_tokens();
-            total += cost;
-            if enabled(&p.id) {
-                enabled_total += cost;
-            }
-            let mut v = serde_json::to_value(p).unwrap();
+            let mut v = if full {
+                serde_json::to_value(p).unwrap()
+            } else {
+                let skills: Vec<&str> = p.skills.iter().map(|s| s.name.as_str()).collect();
+                serde_json::json!({
+                    "id": p.id, "name": p.name, "provides": p.provides, "skills": skills
+                })
+            };
             v["enabled"] = serde_json::Value::Bool(enabled(&p.id));
-            v["estTokens"] = serde_json::Value::from(cost);
+            v["estTokens"] = serde_json::Value::from(p.est_tokens());
             v
         })
         .collect();
-    Ok(serde_json::to_string_pretty(&serde_json::json!({
+    let skill_rows: Vec<serde_json::Value> = skills
+        .iter()
+        .map(|(s, state)| {
+            let mut v = if full {
+                serde_json::to_value(s).unwrap()
+            } else {
+                serde_json::json!({ "name": s.name, "owner": s.owner })
+            };
+            v["state"] = serde_json::Value::from(state.as_str());
+            v["estTokens"] = serde_json::Value::from(s.est_tokens("on"));
+            v
+        })
+        .collect();
+    Ok(serde_json::to_string(&serde_json::json!({
         "plugins": arr,
-        "summary": { "totalEst": total, "enabledEst": enabled_total },
+        "skills": skill_rows,
+        "summary": {
+            "totalEst": totals.all,
+            "enabledEst": totals.enabled,
+            "skillListBudget": totals.budget,
+            "overBudget": totals.over,
+        },
     }))?)
 }
 
-/// `ccplug list` — human table with a COST column and total/enabled cost footer.
-pub fn list_table(plugins: &[Plugin], enabled: &dyn Fn(&str) -> bool) -> String {
+/// `ccplug list` — human tables with a COST column and total/enabled cost footer.
+pub fn list_table(
+    plugins: &[Plugin],
+    skills: &[(Skill, String)],
+    enabled: &dyn Fn(&str) -> bool,
+    totals: &Totals,
+) -> String {
     let mut table = Table::new();
     table.load_preset(UTF8_BORDERS_ONLY);
     table.set_header(vec!["PLUGIN", "ON", "COST (tok)", "PROVIDES", "SKILLS"]);
-    let (mut total, mut enabled_total) = (0u32, 0u32);
     for p in plugins {
         let cost = p.est_tokens();
-        total += cost;
         let on = enabled(&p.id);
-        if on {
-            enabled_total += cost;
-        }
         let skills = p
             .skills
             .iter()
@@ -55,11 +102,29 @@ pub fn list_table(plugins: &[Plugin], enabled: &dyn Fn(&str) -> bool) -> String 
             truncate(&skills, 60),
         ]);
     }
-    format!(
-        "{table}\n{} plugins | cost ~{enabled_total} tok enabled / ~{total} tok all\n\
-         cost = est. always-on tokens from skill descriptions; exact: claude plugin details <name>",
-        plugins.len()
-    )
+    let mut out = table.to_string();
+    if !skills.is_empty() {
+        let mut table = Table::new();
+        table.load_preset(UTF8_BORDERS_ONLY);
+        table.set_header(vec!["SKILL", "STATE", "COST (tok)", "OWNER"]);
+        for (s, state) in skills {
+            let cost = s.est_tokens("on");
+            table.add_row(vec![&s.name, state, &format!("~{cost}"), &s.owner]);
+        }
+        out = format!("{out}\n{table}");
+    }
+    out = format!(
+        "{out}\n{} plugins, {} personal/project skills | project total ~{} tok enabled / ~{} tok if all on\n\
+         cost = est. always-on tokens from full skill descriptions; exact: claude plugin details <name>",
+        plugins.len(),
+        skills.len(),
+        totals.enabled,
+        totals.all
+    );
+    if let Some(note) = totals.over_note() {
+        out = format!("{out}\n{note}");
+    }
+    out
 }
 
 /// One per-target outcome for `enable`/`disable` (spec §6).
@@ -156,7 +221,13 @@ pub fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inventory::Skill;
+
+    const TOTALS: Totals = Totals {
+        enabled: 40,
+        all: 90,
+        budget: 10_000,
+        over: 7,
+    };
 
     fn sample() -> Plugin {
         Plugin {
@@ -164,20 +235,24 @@ mod tests {
             name: "vercel".into(),
             marketplace: "official".into(),
             version: "1".into(),
+            description: String::new(),
             install_path: Default::default(),
             provides: vec!["skills".into(), "mcp".into()],
             skills: vec![Skill {
                 name: "nextjs".into(),
                 description: "x".into(),
                 owner: "plugin".into(),
+                hidden: false,
             }],
-            extra_tokens: 0,
+            command_tokens: 0,
+            agent_tokens: 0,
+            default_on: false,
         }
     }
 
     #[test]
     fn json_has_plugins_key() {
-        let out = list_json(&[sample()], &|_| true).unwrap();
+        let out = list_json(&[sample()], &[], &|_| true, &TOTALS, true).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["plugins"][0]["name"], "vercel");
         assert_eq!(v["plugins"][0]["skills"][0]["owner"], "plugin");
@@ -185,33 +260,18 @@ mod tests {
 
     #[test]
     fn table_marks_enabled() {
-        let out = list_table(&[sample()], &|id| id == "vercel@official");
+        let out = list_table(&[sample()], &[], &|id| id == "vercel@official", &TOTALS);
         assert!(out.contains("vercel@official"));
         assert!(out.contains("✓"));
         assert!(out.contains("1 plugins"));
     }
 
     #[test]
-    fn json_summary_counts_only_enabled() {
-        let mut on = sample(); // enabled
-        on.id = "on@m".into();
-        let mut off = sample(); // disabled
-        off.id = "off@m".into();
-        let cost = on.est_tokens();
-        assert!(cost > 0);
-
-        let out = list_json(&[on.clone(), off], &|id| id == "on@m").unwrap();
-        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["plugins"][0]["estTokens"], cost);
-        assert_eq!(v["summary"]["totalEst"], cost * 2);
-        assert_eq!(v["summary"]["enabledEst"], cost); // only the enabled one
-    }
-
-    #[test]
     fn table_shows_cost_column_and_footer() {
-        let out = list_table(&[sample()], &|_| true);
+        let out = list_table(&[sample()], &[], &|_| true, &TOTALS);
         assert!(out.contains("COST"));
         assert!(out.contains(&format!("~{}", sample().est_tokens())));
-        assert!(out.contains("tok enabled"));
+        assert!(out.contains("~40 tok enabled / ~90 tok if all on"));
+        assert!(out.contains("~7 tok over Claude Code's ~10000 tok cap"));
     }
 }

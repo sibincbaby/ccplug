@@ -13,8 +13,8 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// List every global plugin, its skills, and enabled state
-    List(CommonFlags),
+    /// List every global plugin and personal/project skill, with enabled state and cost
+    List(ListArgs),
     /// Show what is effectively active in the current project after the cascade
     Status(CommonFlags),
     /// Enable plugins/skills for the chosen scope
@@ -72,8 +72,17 @@ pub struct CommonFlags {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct ListArgs {
+    /// Show only these (same names as enable/disable takes); `--json` then adds descriptions
+    pub names: Vec<String>,
+
+    #[command(flatten)]
+    pub common: CommonFlags,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct MutateArgs {
-    /// Targets: `plugin` | `plugin:skill` | `plugin:*`
+    /// Targets: `plugin` | `plugin@market` | `skill` | `plugin:*`
     pub targets: Vec<String>,
 
     #[command(flatten)]
@@ -145,7 +154,7 @@ mod tests {
     #[test]
     fn scope_defaults_to_project_and_parses_user() {
         if let Command::List(f) = parse(&["ccplug", "list"]) {
-            assert_eq!(f.scope, Scope::Project);
+            assert_eq!(f.common.scope, Scope::Project);
         } else {
             panic!("expected list");
         }

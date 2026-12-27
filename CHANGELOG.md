@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+After upgrading, run `ccplug skill install --force`: the skill from 0.3.x expects descriptions in `list --json`.
+
+- **Synced plugins:** `list` and `status` now include plugins synced from the signed-in claude.ai account (`<name>@synced`), and `enable`/`disable` accept them. They are on unless a settings file or the plugin's own `defaultEnabled` says otherwise (`source: "default"`), and off when an installed plugin of the same name replaces them (`source: "shadowed"`). Disabling that installed plugin warns that the synced one loads instead.
+- **Personal and project skills:** `list` now shows skills from `~/.claude/skills` and `.claude/skills` with their `skillOverrides` state and cost (`skills` in `--json`), and accepts the bare skill name as a target.
+- **Smaller `list --json` (breaking for scripts):** it now returns names, states and costs on one line, with each plugin's `skills` as plain names. `ccplug list <name>... --json` returns the chosen items in full, with skill descriptions and the plugin's own `description`.
+- **Totals account for Claude Code's cap on the skill list:** `enabledEst` and `totalEst` now include personal and project skills, and stop where Claude Code starts cutting descriptions (1% of the context window, or your `skillListingBudgetFraction` / `SLASH_COMMAND_TOOL_CHAR_BUDGET`). Built-in skills, claude.ai skills and your own commands count against the cap first. Previously the totals added up full descriptions, which overstated savings many times over with a lot of skills installed. New `overBudget` and `skillListBudget` fields show how far past the cap the list is. `estTokens` per item is still the full cost. `summary` always covers the whole project, even when `list` is given names.
+- Skills with `disable-model-invocation` count as 0 tokens, because their description never loads. Skills without a `name` use their folder name instead of being skipped.
+- **Skill overrides:** personal and project skills now go by their folder name, which is what Claude Code matches in `skillOverrides`. Previously ccplug used the frontmatter `name`, so disabling a skill whose folder is named differently did nothing.
+- **LSP detection:** plugins that declare language servers through `lspServers` in `plugin.json` or a `.lsp.json` file now show `lsp` in `provides`, and `disable` warns about them. Previously ccplug looked for a key plugins don't use, so neither happened.
+- **Backup:** `<file>.bak` now keeps the settings file as it was before ccplug's first write. Previously every write replaced it, so the original was lost on the second one. Delete the `.bak` to have the next write take a fresh one.
+
 ## 0.3.3
 
 - **Cost accuracy:** the frontmatter parser now handles YAML block scalars (`description: >` / `|`) and multi-line plain values — previously such descriptions were read as the literal `>` (e.g. ponytail showed ~19 tok instead of ~600).

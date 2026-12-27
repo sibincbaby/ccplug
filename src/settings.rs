@@ -30,12 +30,24 @@ pub fn read_value(path: &Path) -> Result<Value> {
 pub struct Effective {
     pub plugins: Vec<(String, bool, Scope)>, // sorted by id
     pub overrides: Vec<(String, String)>,    // skill name → on/name-only/off
+    pub skill_budget: u32,                   // tokens Claude Code allows the skill list
+    pub bundled_skills: bool,                // Claude Code's built-in skills load
 }
+
+// Claude Code sizes the skill list cap in characters, counting 3 to a token.
+const CHARS_PER_TOKEN: f64 = 3.0;
+// shortcut: assumes a 1M-token context window, as on every Claude 5 model; look at `model` if
+// people run ccplug for the older 200K ones.
+const CONTEXT_WINDOW: f64 = 1_000_000.0;
+const BUDGET_VAR: &str = "SLASH_COMMAND_TOOL_CHAR_BUDGET";
 
 pub fn effective(project: &Path, home: &Path) -> Result<Effective> {
     use std::collections::BTreeMap;
     let mut plugins: BTreeMap<String, (bool, Scope)> = BTreeMap::new();
     let mut overrides: BTreeMap<String, String> = BTreeMap::new();
+    let mut fraction = 0.01;
+    let mut budget_chars = std::env::var(BUDGET_VAR).ok();
+    let mut bundled_skills = true;
 
     for scope in [Scope::User, Scope::Project, Scope::Local] {
         let v = read_value(&scope_path(scope, project, home))?;
@@ -53,9 +65,25 @@ pub fn effective(project: &Path, home: &Path) -> Result<Effective> {
                 }
             }
         }
+        if let Some(n) = v["skillListingBudgetFraction"].as_f64() {
+            fraction = n;
+        }
+        if let Some(s) = v["env"][BUDGET_VAR].as_str() {
+            budget_chars = Some(s.to_string());
+        }
+        if let Some(off) = v["disableBundledSkills"].as_bool() {
+            bundled_skills = !off;
+        }
     }
 
+    let skill_budget = match budget_chars.and_then(|s| s.parse::<f64>().ok()) {
+        Some(chars) => chars / CHARS_PER_TOKEN,
+        None => CONTEXT_WINDOW * fraction,
+    };
+
     Ok(Effective {
+        skill_budget: skill_budget.round() as u32,
+        bundled_skills,
         plugins: plugins.into_iter().map(|(k, (b, s))| (k, b, s)).collect(),
         overrides: overrides.into_iter().collect(),
     })
@@ -77,7 +105,8 @@ pub struct Applied {
 
 /// Read-modify-write a single settings file, touching only `enabledPlugins`/`skillOverrides`.
 /// Preserves every other key (and key order, via serde_json `preserve_order`). Never rewrites
-/// wholesale. Backs up to `<path>.bak` once before the first real write; `dry_run` writes nothing.
+/// wholesale. Backs up to `<path>.bak` before the first real write and never overwrites that
+/// backup; `dry_run` writes nothing.
 // ponytail: serde_json reformats (drops comments / exact whitespace) but preserves all keys and
 // order — acceptable for settings.json; upgrade to a JSONC-preserving editor only if a user keeps
 // comments in these files.
@@ -122,7 +151,10 @@ pub fn apply(path: &Path, change: &Change, dry_run: bool) -> Result<Applied> {
     if changed && !dry_run {
         if existed {
             let bak = path.with_extension("json.bak");
-            std::fs::copy(path, &bak).with_context(|| format!("backing up {}", path.display()))?;
+            if !bak.exists() {
+                std::fs::copy(path, &bak)
+                    .with_context(|| format!("backing up {}", path.display()))?;
+            }
             backup = Some(bak);
         } else if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -224,6 +256,26 @@ mod tests {
         assert_eq!(v["enabledPlugins"]["keep@m"], true); // existing toggle intact
         assert_eq!(v["enabledPlugins"]["vercel@m"], false); // new toggle applied
         assert_eq!(v["skillOverrides"]["deploy"], "off");
+    }
+
+    #[test]
+    fn later_writes_keep_the_original_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = r#"{"model":"opus"}"#;
+        fs::write(&path, original).unwrap();
+
+        for on in [false, true] {
+            let change = Change {
+                set_plugin: vec![("x@m".into(), on)],
+                ..Default::default()
+            };
+            let applied = apply(&path, &change, false).unwrap();
+            assert_eq!(
+                fs::read_to_string(applied.backup.unwrap()).unwrap(),
+                original
+            );
+        }
     }
 
     #[test]

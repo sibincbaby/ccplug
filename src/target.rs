@@ -23,6 +23,17 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    fn loose(raw: &str, name: &str) -> Self {
+        Resolved {
+            raw: raw.to_string(),
+            kind: Kind::LooseSkill,
+            plugin_id: None,
+            skill: Some(name.to_string()),
+            ok: true,
+            reason: None,
+        }
+    }
+
     fn bad(raw: &str, kind: Kind, reason: &str) -> Self {
         Resolved {
             raw: raw.to_string(),
@@ -43,7 +54,7 @@ pub fn resolve(raw: &str, plugins: &[Plugin], loose: &[Skill]) -> Resolved {
     };
 
     match right {
-        // bare plugin
+        // bare plugin, else a loose skill of that name
         None => match resolve_plugin(left, plugins) {
             Ok(id) => Resolved {
                 raw: raw.to_string(),
@@ -53,6 +64,7 @@ pub fn resolve(raw: &str, plugins: &[Plugin], loose: &[Skill]) -> Resolved {
                 ok: true,
                 reason: None,
             },
+            Err(_) if loose.iter().any(|s| s.name == left) => Resolved::loose(raw, left),
             Err(reason) => Resolved::bad(raw, Kind::Plugin, reason),
         },
 
@@ -92,14 +104,7 @@ pub fn resolve(raw: &str, plugins: &[Plugin], loose: &[Skill]) -> Resolved {
             }
 
             if loose.iter().any(|s| s.name == skill) {
-                Resolved {
-                    raw: raw.to_string(),
-                    kind: Kind::LooseSkill,
-                    plugin_id: None,
-                    skill: Some(skill.to_string()),
-                    ok: true,
-                    reason: None,
-                }
+                Resolved::loose(raw, skill)
             } else {
                 Resolved::bad(raw, Kind::PluginSkill, "unknown-skill")
             }
@@ -108,6 +113,7 @@ pub fn resolve(raw: &str, plugins: &[Plugin], loose: &[Skill]) -> Resolved {
 }
 
 /// Resolve a plugin reference (bare `name` or full `name@marketplace`) to a full id.
+/// A bare name prefers an installed plugin over a claude.ai-synced one, as Claude Code does.
 fn resolve_plugin(reference: &str, plugins: &[Plugin]) -> Result<String, &'static str> {
     if reference.contains('@') {
         return plugins
@@ -116,7 +122,15 @@ fn resolve_plugin(reference: &str, plugins: &[Plugin]) -> Result<String, &'stati
             .map(|p| p.id.clone())
             .ok_or("unknown-plugin");
     }
-    let matches: Vec<&Plugin> = plugins.iter().filter(|p| p.name == reference).collect();
+    let (synced, installed): (Vec<&Plugin>, Vec<&Plugin>) = plugins
+        .iter()
+        .filter(|p| p.name == reference)
+        .partition(|p| p.marketplace == "synced");
+    let matches = if installed.is_empty() {
+        synced
+    } else {
+        installed
+    };
     match matches.as_slice() {
         [] => Err("unknown-plugin"),
         [p] => Ok(p.id.clone()),
@@ -135,6 +149,7 @@ mod tests {
             name: name.to_string(),
             marketplace: marketplace.to_string(),
             version: "1".into(),
+            description: String::new(),
             install_path: Default::default(),
             provides: vec![],
             skills: skills
@@ -143,9 +158,12 @@ mod tests {
                     name: s.to_string(),
                     description: String::new(),
                     owner: "plugin".into(),
+                    hidden: false,
                 })
                 .collect(),
-            extra_tokens: 0,
+            command_tokens: 0,
+            agent_tokens: 0,
+            default_on: false,
         }
     }
 
@@ -197,12 +215,15 @@ mod tests {
         let loose = vec![Skill {
             name: "myloose".into(),
             description: String::new(),
-            owner: "loose".into(),
+            owner: "personal".into(),
+            hidden: false,
         }];
         let r = resolve("anything:myloose", &fixture(), &loose);
         assert_eq!(r.kind, Kind::LooseSkill);
         assert!(r.ok);
         assert_eq!(r.skill.as_deref(), Some("myloose"));
+        let r = resolve("myloose", &fixture(), &loose);
+        assert_eq!((r.kind, r.ok), (Kind::LooseSkill, true));
     }
 
     #[test]

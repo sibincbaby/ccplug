@@ -35,19 +35,26 @@ claude plugin install ccplug@ccplug             # the skill
 ## Commands
 
 ```
-ccplug list                  # every global plugin + its skills + enabled state + est cost
-ccplug list --sort cost      # rank plugins by estimated always-on token cost (expensive first)
+ccplug list                  # every global plugin and personal/project skill + state + est cost
+ccplug list <name>...        # only these; with --json, adds their descriptions
+ccplug list --sort cost      # rank plugins and skills by estimated always-on token cost (expensive first)
 ccplug status                # what is EFFECTIVELY active in the cwd project after the cascade
 ccplug enable  <target>...   # bulk enable
 ccplug disable <target>...   # bulk disable
 ccplug skill install         # write the bundled skill to ~/.claude/skills/ccplug (--force to refresh)
 ```
 
-`list` shows a **COST** column — an estimate of each plugin's always-on token cost (its skill, agent and command descriptions, which load every session) — with a footer totalling enabled vs all. `status` reports the project's enabled cost (`enabledEst`). Cost is a local `chars/4` estimate; `claude plugin details <name>` gives exact numbers.
+`list` shows a **COST** column — an estimate of each plugin's always-on token cost (its skill, agent and command descriptions, which load every session). Cost is a local `chars/4` estimate; `claude plugin details <name>` gives Claude Code's own.
+
+Claude Code caps the skill list at 1% of the context window (~10,000 tokens) and shortens descriptions to fit, so the rows can add up to far more than a session really loads. The project total (`enabledEst` in `list` and `status`) allows for that cap: it is what your plugins and skills add after Claude Code's built-in skills, claude.ai skills and your own commands have taken their share. The difference between two totals is the estimated saving. `overBudget` is how far the list is past the cap; trimming skills up to that point saves no tokens, but the ones you keep get fuller descriptions.
+
+The cap follows `skillListingBudgetFraction` and `SLASH_COMMAND_TOOL_CHAR_BUDGET` if you set them, and assumes a 1M-token context window. Not counted: text a plugin's startup hooks add, and its MCP tools. `/context` in Claude Code shows the real numbers.
+
+Plugins synced from your claude.ai account appear as `<name>@synced`. They load by default, so `status` shows their source as `default` until a settings file mentions them, or `shadowed` when an installed plugin of the same name loads instead.
 
 ### Deciding what to enable (for Claude, or you)
 
-`ccplug list --json` returns each skill with its own `description` — the "what it does + when to use it" summary (the same text Claude uses to decide when to fire a skill). **Decide by description, not by plugin name.** A name like `vercel` says little; its skills' descriptions tell you whether this project will ever call them. Only open a skill's full `SKILL.md` body if a description is genuinely ambiguous — bodies are large and lazy-loaded, so reading them wholesale re-pays the very context tax ccplug removes.
+`ccplug list --json` returns names, states and costs only, to keep it cheap for Claude to read. `ccplug list <name>... --json` adds the descriptions for the items you name: the plugin's own, and each skill's — the "what it does + when to use it" summary (the same text Claude uses to decide when to fire a skill). **Decide by description, not by plugin name.** A name like `vercel` says little; its skills' descriptions tell you whether this project will ever call them. Only open a skill's full `SKILL.md` body if a description is genuinely ambiguous — bodies are large and lazy-loaded, so reading them wholesale re-pays the very context tax ccplug removes.
 
 Weigh **fit × cost**: a high-`estTokens` skill the project will never trigger is the first to disable; a cheap, occasionally-useful one can stay.
 
@@ -58,6 +65,8 @@ The right subset is **dynamic** — re-run `list` and adjust when the task moves
 ```
 plugin            vercel                       whole plugin (bare name auto-resolves to name@marketplace)
 plugin@market     vercel@claude-plugins-...    disambiguate a name shared across marketplaces
+name@synced       design@synced                a plugin synced from claude.ai
+skill             deploy                       a personal/project skill (loose:deploy if a plugin has that name)
 plugin:skill      vercel:nextjs                a single skill   (see "v1 limits")
 plugin:*          vercel:*                     all skills of a plugin (v1: whole plugin)
 ```
@@ -77,6 +86,7 @@ Scope → file: `project` = `.claude/settings.json`, `local` = `.claude/settings
 
 ```bash
 ccplug list --json
+ccplug list vercel deploy --json                     # descriptions for these two
 ccplug disable firebase pyright-lsp                 # trim a frontend project
 ccplug enable --stdin <<< '["vercel","ponytail"]'   # agent / bulk path
 ccplug disable vercel --dry-run                      # preview (warns it also drops the MCP server)
